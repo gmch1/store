@@ -1,5 +1,6 @@
 [
   "ming-store.patch",
   "update-state.patch",
-  "repository-dns.patch"
+  "repository-dns.patch",
+  "local-network.patch"
 ]

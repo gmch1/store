@@ -1,0 +1,155 @@
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 8900c91..5e4881b 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -3,6 +3,7 @@
+     xmlns:tools="http://schemas.android.com/tools">
+ 
+     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
++    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+     <uses-permission android:name="android.permission.INTERNET" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+diff --git a/app/src/main/kotlin/com/looker/droidify/MainActivity.kt b/app/src/main/kotlin/com/looker/droidify/MainActivity.kt
+index 076bfc4..c39d90d 100644
+--- a/app/src/main/kotlin/com/looker/droidify/MainActivity.kt
++++ b/app/src/main/kotlin/com/looker/droidify/MainActivity.kt
+@@ -1,6 +1,19 @@
+ package com.looker.droidify
+ 
++import android.Manifest
+ import android.content.Intent
++import android.content.pm.PackageManager
++import android.net.ConnectivityManager
++import android.net.NetworkCapabilities
++import android.provider.Settings
++import android.widget.Toast
++import androidx.core.net.toUri
++import androidx.lifecycle.Lifecycle
++import androidx.lifecycle.withResumed
++import com.looker.droidify.di.RepositoryDns
++import java.net.URI
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.withContext
+ import android.os.Build
+ import android.os.Bundle
+ import android.os.Parcelable
+@@ -63,6 +76,20 @@ class MainActivity : AppCompatActivity() {
+             "${BuildConfig.APPLICATION_ID}.intent.extra.CACHE_FILE_NAME"
+     }
+ 
++    private var pendingSync: (() -> Unit)? = null
++    private var checkingAccess = false
++    private var askedThisSession = false
++    private val localPermission =
++        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
++            val action = pendingSync
++            pendingSync = null
++            if (granted) {
++                action?.invoke() ?: lifecycleScope.launch { foregroundSync.syncIfStale() }
++            } else {
++                Toast.makeText(this, R.string.store_lan_denied, Toast.LENGTH_LONG).show()
++            }
++        }
++
+     private val notificationPermission =
+         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+ 
+@@ -181,7 +208,61 @@ class MainActivity : AppCompatActivity() {
+ 
+     override fun onStart() {
+         super.onStart()
+-        lifecycleScope.launch { foregroundSync.syncIfStale() }
++        withRepositoryAccess(automatic = true) {
++            lifecycleScope.launch { foregroundSync.syncIfStale() }
++        }
++    }
++
++    /** Android 17 also protects globally routable IPv6 peers on the same link. */
++    internal fun withRepositoryAccess(automatic: Boolean = false, action: () -> Unit) {
++        if (Build.VERSION.SDK_INT < 37 ||
++            checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
++        ) {
++            action()
++            return
++        }
++        if (pendingSync != null || checkingAccess) return
++        val connectivity = getSystemService(ConnectivityManager::class.java)
++        val network = connectivity.activeNetwork
++        if (network == null || connectivity.getNetworkCapabilities(network)
++                ?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) != true
++        ) {
++            action()
++            return
++        }
++        checkingAccess = true
++        lifecycleScope.launch {
++            try {
++                val routes = connectivity.getLinkProperties(network)?.routes.orEmpty()
++                val onLink = withContext(Dispatchers.IO) {
++                    val addresses = try {
++                        RepositoryDns().lookup(URI(StoreConfig.REPO_URL).host)
++                    } catch (_: java.net.UnknownHostException) {
++                        emptyList()
++                    }
++                    addresses.any { address ->
++                        routes.any { !it.isDefaultRoute && !it.hasGateway() && it.matches(address) }
++                    }
++                }
++                lifecycle.withResumed {
++                    when {
++                        !onLink || network != connectivity.activeNetwork -> action()
++                        automatic && askedThisSession -> Unit
++                        askedThisSession && !shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_LOCAL_NETWORK) -> {
++                            Toast.makeText(this@MainActivity, R.string.store_lan_denied, Toast.LENGTH_LONG).show()
++                            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:$packageName".toUri()))
++                        }
++                        else -> {
++                            askedThisSession = true
++                            pendingSync = action
++                            localPermission.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
++                        }
++                    }
++                }
++            } finally {
++                checkingAccess = false
++            }
++        }
+     }
+ 
+     override fun onDestroy() {
+diff --git a/app/src/main/kotlin/com/looker/droidify/ui/tabsFragment/TabsFragment.kt b/app/src/main/kotlin/com/looker/droidify/ui/tabsFragment/TabsFragment.kt
+index dbc87bc..fa34293 100644
+--- a/app/src/main/kotlin/com/looker/droidify/ui/tabsFragment/TabsFragment.kt
++++ b/app/src/main/kotlin/com/looker/droidify/ui/tabsFragment/TabsFragment.kt
+@@ -212,7 +212,9 @@ class TabsFragment : ScreenFragment() {
+                 .setIcon(toolbar.context.getMutatedIcon(R.drawable.ic_sync))
+                 .setShowAsActionFlags(MenuItem.SHOW_AS_ACTION_ALWAYS)
+                 .setOnMenuItemClickListener {
+-                    syncConnection.binder?.sync(SyncService.SyncRequest.MANUAL)
++                    mainActivity.withRepositoryAccess {
++                        syncConnection.binder?.sync(SyncService.SyncRequest.MANUAL)
++                    }
+                     true
+                 }
+ 
+@@ -261,7 +263,9 @@ class TabsFragment : ScreenFragment() {
+                 }
+                 viewLifecycleOwner.lifecycleScope.launch {
+                     viewModel.resetPrivacyFetchTimestamps()
+-                    syncConnection.binder?.sync(SyncService.SyncRequest.FORCE)
++                    mainActivity.withRepositoryAccess {
++                        syncConnection.binder?.sync(SyncService.SyncRequest.FORCE)
++                    }
+                 }
+                 true
+             }
+diff --git a/app/src/main/res/values/store_lan.xml b/app/src/main/res/values/store_lan.xml
+new file mode 100644
+index 0000000..a098226
+--- /dev/null
++++ b/app/src/main/res/values/store_lan.xml
+@@ -0,0 +1,3 @@
++<resources>
++    <string name="store_lan_denied">商店服务器在当前 Wi-Fi 内，请允许本地网络访问后重新同步，或切换到移动网络。</string>
++</resources>
