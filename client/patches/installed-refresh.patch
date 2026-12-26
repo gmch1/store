@@ -1,0 +1,344 @@
+diff --git a/app/src/main/kotlin/com/looker/droidify/Droidify.kt b/app/src/main/kotlin/com/looker/droidify/Droidify.kt
+index 43fdad8..875dc52 100644
+--- a/app/src/main/kotlin/com/looker/droidify/Droidify.kt
++++ b/app/src/main/kotlin/com/looker/droidify/Droidify.kt
+@@ -92,6 +92,7 @@ class Droidify : Application(), SingletonImageLoader.Factory, Configuration.Prov
+             InstalledAppReceiver(packageManager),
+             IntentFilter().apply {
+                 addAction(Intent.ACTION_PACKAGE_ADDED)
++                addAction(Intent.ACTION_PACKAGE_REPLACED)
+                 addAction(Intent.ACTION_PACKAGE_REMOVED)
+                 addDataScheme("package")
+             },
+diff --git a/app/src/main/kotlin/com/looker/droidify/MainActivity.kt b/app/src/main/kotlin/com/looker/droidify/MainActivity.kt
+index c39d90d..d3ce31f 100644
+--- a/app/src/main/kotlin/com/looker/droidify/MainActivity.kt
++++ b/app/src/main/kotlin/com/looker/droidify/MainActivity.kt
+@@ -206,6 +206,14 @@ class MainActivity : AppCompatActivity() {
+         backHandler()
+     }
+ 
++    @Inject
++    lateinit var installedRefresh: com.looker.droidify.update.InstalledRefresh
++
++    override fun onResume() {
++        super.onResume()
++        lifecycleScope.launch { installedRefresh.refresh() }
++    }
++
+     override fun onStart() {
+         super.onStart()
+         withRepositoryAccess(automatic = true) {
+diff --git a/app/src/main/kotlin/com/looker/droidify/database/Database.kt b/app/src/main/kotlin/com/looker/droidify/database/Database.kt
+index 57797ae..2576b57 100644
+--- a/app/src/main/kotlin/com/looker/droidify/database/Database.kt
++++ b/app/src/main/kotlin/com/looker/droidify/database/Database.kt
+@@ -227,10 +227,11 @@ object Database {
+             }
+         }
+ 
+-    fun flowCollection(subject: Subject): Flow<Unit> = callbackFlow {
++    fun flowCollection(subject: Subject, initial: Boolean = false): Flow<Unit> = callbackFlow {
+         val callback: () -> Unit = { trySend(Unit) }
+         val dataObservable = dataObservable(subject)
+         dataObservable(true, callback)
++        if (initial) callback()
+ 
+         awaitClose { dataObservable(false, callback) }
+     }.flowOn(Dispatchers.IO)
+@@ -477,8 +478,7 @@ object Database {
+ 
+     object ProductAdapter {
+ 
+-        fun getStream(packageName: String): Flow<List<Product>> = flowOf(Unit)
+-            .onCompletion { if (it == null) emitAll(flowCollection(Subject.Products)) }
++        fun getStream(packageName: String): Flow<List<Product>> = flowCollection(Subject.Products, initial = true)
+             .map { get(packageName, null) }
+             .flowOn(Dispatchers.IO)
+ 
+@@ -499,8 +499,7 @@ object Database {
+                 }
+             }
+ 
+-        fun getUpdatesStream(skipSignatureCheck: Boolean): Flow<List<ProductItem>> = flowOf(Unit)
+-            .onCompletion { if (it == null) emitAll(flowCollection(Subject.Products)) }
++        fun getUpdatesStream(skipSignatureCheck: Boolean): Flow<List<ProductItem>> = flowCollection(Subject.Products, initial = true)
+             // Crashes due to immediate retrieval of data?
+             .onEach { delay(50) }
+             .map { getUpdates(skipSignatureCheck) }
+@@ -547,8 +546,7 @@ object Database {
+             ).use { it.asSequence().map(::transform).toList() }
+         }
+ 
+-        fun getCountStream(repositoryId: Long): Flow<Int> = flowOf(Unit)
+-            .onCompletion { if (it == null) emitAll(flowCollection(Subject.Products)) }
++        fun getCountStream(repositoryId: Long): Flow<Int> = flowCollection(Subject.Products, initial = true)
+             .map { getCount(repositoryId) }
+             .flowOn(Dispatchers.IO)
+ 
+@@ -700,8 +698,7 @@ object Database {
+ 
+     object CategoryAdapter {
+ 
+-        fun getAllStream(): Flow<Set<String>> = flowOf(Unit)
+-            .onCompletion { if (it == null) emitAll(flowCollection(Subject.Products)) }
++        fun getAllStream(): Flow<Set<String>> = flowCollection(Subject.Products, initial = true)
+             .map { getAll() }
+             .flowOn(Dispatchers.IO)
+ 
+@@ -725,8 +722,7 @@ object Database {
+ 
+     object InstalledAdapter {
+ 
+-        fun getStream(packageName: String): Flow<InstalledItem?> = flowOf(Unit)
+-            .onCompletion { if (it == null) emitAll(flowCollection(Subject.Products)) }
++        fun getStream(packageName: String): Flow<InstalledItem?> = flowCollection(Subject.Products, initial = true)
+             .map { get(packageName, null) }
+             .flowOn(Dispatchers.IO)
+ 
+@@ -764,9 +760,40 @@ object Database {
+             }
+         }
+ 
+-        fun put(installedItem: InstalledItem) = put(installedItem, true)
++        private var revision = 0L
+ 
++        @Synchronized
++        fun generation(): Long = revision
++
++        @Synchronized
++        fun put(installedItem: InstalledItem) {
++            revision++
++            put(installedItem, true)
++        }
++
++        // A broadcast may have committed a newer version while PackageManager was scanning.
++        @Synchronized
++        fun reconcile(generation: Long, items: List<InstalledItem>): Boolean {
++            if (revision != generation) return false
++            val current = db.query(Schema.Installed.name).use { cursor ->
++                cursor.asSequence().map(::transform).associateBy { it.packageName }
++            }
++            val incoming = items.associateBy { it.packageName }
++            if (incoming == current) return true
++            db.transaction {
++                for ((name, item) in incoming) if (current[name] != item) put(item, false)
++                for (name in current.keys - incoming.keys) {
++                    db.delete(Schema.Installed.name, "${Schema.Installed.ROW_PACKAGE_NAME} = ?", arrayOf(name))
++                }
++            }
++            revision++
++            notifyChanged(Subject.Products)
++            return true
++        }
++
++        @Synchronized
+         fun putAll(installedItems: List<InstalledItem>) {
++            revision++
+             db.transaction {
+                 db.delete(Schema.Installed.name, null, null)
+                 installedItems.forEach { put(it, false) }
+@@ -774,7 +801,9 @@ object Database {
+             notifyChanged(Subject.Products)
+         }
+ 
++        @Synchronized
+         fun delete(packageName: String) {
++            revision++
+             val count = db.delete(
+                 Schema.Installed.name,
+                 "${Schema.Installed.ROW_PACKAGE_NAME} = ?",
+diff --git a/app/src/main/kotlin/com/looker/droidify/database/QueryLoader.kt b/app/src/main/kotlin/com/looker/droidify/database/QueryLoader.kt
+index 9b151b4..d9f69e4 100644
+--- a/app/src/main/kotlin/com/looker/droidify/database/QueryLoader.kt
++++ b/app/src/main/kotlin/com/looker/droidify/database/QueryLoader.kt
+@@ -65,9 +65,9 @@ class QueryLoader(context: Context, private val query: (CancellationSignal) -> C
+ 
+     override fun onStartLoading() {
+         cursor?.let(this::deliverResult)
+-        if (takeContentChanged() || cursor == null) {
+-            forceLoad()
+-        }
++        // A stopped loader may have cancelled its only invalidation before delivery.
++        takeContentChanged()
++        forceLoad()
+     }
+ 
+     override fun onStopLoading() {
+diff --git a/app/src/main/kotlin/com/looker/droidify/receivers/InstalledAppReceiver.kt b/app/src/main/kotlin/com/looker/droidify/receivers/InstalledAppReceiver.kt
+index e280d78..04d6bd2 100644
+--- a/app/src/main/kotlin/com/looker/droidify/receivers/InstalledAppReceiver.kt
++++ b/app/src/main/kotlin/com/looker/droidify/receivers/InstalledAppReceiver.kt
+@@ -24,15 +24,16 @@ class InstalledAppReceiver(
+         if (packageName != null) {
+             when (intent.action.orEmpty()) {
+                 Intent.ACTION_PACKAGE_ADDED,
++                Intent.ACTION_PACKAGE_REPLACED,
+                 Intent.ACTION_PACKAGE_REMOVED,
+                 -> {
+                     val packageInfo = packageManager.getPackageInfoCompat(packageName)
+                     if (packageInfo != null) {
+                         Database.InstalledAdapter.put(packageInfo.toInstalledItem())
+-                        if (intent.action == Intent.ACTION_PACKAGE_ADDED) {
++                        if (intent.action != Intent.ACTION_PACKAGE_REMOVED) {
+                             context.notificationManager?.removeInstallNotification(packageName)
+                         }
+-                    } else {
++                    } else if (intent.action == Intent.ACTION_PACKAGE_REMOVED) {
+                         Database.InstalledAdapter.delete(packageName)
+                     }
+                 }
+diff --git a/app/src/main/kotlin/com/looker/droidify/update/InstalledRefresh.kt b/app/src/main/kotlin/com/looker/droidify/update/InstalledRefresh.kt
+new file mode 100644
+index 0000000..eb76108
+--- /dev/null
++++ b/app/src/main/kotlin/com/looker/droidify/update/InstalledRefresh.kt
+@@ -0,0 +1,44 @@
++package com.looker.droidify.update
++
++import android.content.Context
++import com.looker.droidify.database.Database
++import com.looker.droidify.utility.common.extension.getInstalledPackagesCompat
++import com.looker.droidify.utility.extension.toInstalledItem
++import dagger.hilt.android.qualifiers.ApplicationContext
++import javax.inject.Inject
++import javax.inject.Singleton
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.sync.withLock
++import kotlinx.coroutines.withContext
++
++/** Independent of index downloads, cache age, and local network permission. */
++@Singleton
++class InstalledRefresh @Inject constructor(
++    @ApplicationContext private val context: Context,
++    private val notifications: UpdateNotifications,
++) {
++    private val lock = Mutex()
++
++    private suspend fun checkOnce(): Boolean = lock.withLock {
++        val installed = Database.InstalledAdapter
++        val generation = installed.generation()
++        val packages = context.packageManager.getInstalledPackagesCompat()
++        // A failed or incomplete query must not turn into a mass uninstall.
++        if (packages == null || packages.none { it.packageName == context.packageName }) return@withLock true
++        val applied = installed.reconcile(generation, packages.map { it.toInstalledItem() })
++        // Repair an existing notice even when the database was already current.
++        val pending = notifications.refresh()
++        !applied || pending.isNotEmpty()
++    }
++
++    suspend fun refresh() = withContext(Dispatchers.IO) {
++        if (checkOnce()) {
++            // Installer UI may return before PackageManager publishes the replacement.
++            delay(1500)
++            checkOnce()
++        }
++        Unit
++    }
++}
+diff --git a/app/src/test/kotlin/com/looker/droidify/update/InstalledAppReceiverTest.kt b/app/src/test/kotlin/com/looker/droidify/update/InstalledAppReceiverTest.kt
+index 0693f53..3f2f7b3 100644
+--- a/app/src/test/kotlin/com/looker/droidify/update/InstalledAppReceiverTest.kt
++++ b/app/src/test/kotlin/com/looker/droidify/update/InstalledAppReceiverTest.kt
+@@ -73,6 +73,23 @@ class InstalledAppReceiverTest {
+         assertTrue(manager.activeNotifications.isEmpty())
+     }
+ 
++    @Test
++    fun replacementWithoutAddedUpdatesSnapshot() {
++        shadowOf(context.packageManager).installPackage(PackageInfo().apply {
++            packageName = this@InstalledAppReceiverTest.packageName
++            versionName = "3.0"
++            longVersionCode = 3
++        })
++        receiver.onReceive(context, Intent(Intent.ACTION_PACKAGE_REPLACED, Uri.parse("package:$packageName")))
++        verify { Database.InstalledAdapter.put(match { it.versionCode == 3L }) }
++    }
++
++    @Test
++    fun transientReplacementLookupFailureKeepsOldSnapshot() {
++        receiver.onReceive(context, Intent(Intent.ACTION_PACKAGE_REPLACED, Uri.parse("package:$packageName")))
++        verify(exactly = 0) { Database.InstalledAdapter.delete(any()) }
++    }
++
+     @Test
+     fun genuineUninstallRemovesInstalledSnapshot() {
+         receiver.onReceive(context, Intent(Intent.ACTION_PACKAGE_REMOVED, Uri.parse("package:$packageName")))
+diff --git a/app/src/test/kotlin/com/looker/droidify/update/InstalledRefreshTest.kt b/app/src/test/kotlin/com/looker/droidify/update/InstalledRefreshTest.kt
+new file mode 100644
+index 0000000..b807c65
+--- /dev/null
++++ b/app/src/test/kotlin/com/looker/droidify/update/InstalledRefreshTest.kt
+@@ -0,0 +1,70 @@
++package com.looker.droidify.update
++
++import android.app.Application
++import android.content.Context
++import android.content.pm.PackageInfo
++import androidx.test.core.app.ApplicationProvider
++import com.looker.droidify.database.Database
++import com.looker.droidify.model.InstalledItem
++import io.mockk.coEvery
++import io.mockk.coVerify
++import io.mockk.mockk
++import kotlinx.coroutines.runBlocking
++import org.junit.Assert.*
++import org.junit.Before
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.Shadows.shadowOf
++import org.robolectric.annotation.Config
++
++@RunWith(RobolectricTestRunner::class)
++@Config(application = Application::class, sdk = [35])
++class InstalledRefreshTest {
++    private lateinit var context: Context
++    private val installed = Database.InstalledAdapter
++    private val old = InstalledItem("com.example.probe", "1", 1, "")
++    private val notifications = mockk<UpdateNotifications>()
++
++    @Before
++    fun setup() {
++        context = ApplicationProvider.getApplicationContext()
++        Database.init(context)
++        installed.putAll(listOf(old))
++        coEvery { notifications.refresh(false) } returns emptyList()
++    }
++
++    @Test
++    fun missedBroadcastAndUnchangedIndexStillRepairSnapshotAndNotice() = runBlocking {
++        shadowOf(context.packageManager).installPackage(PackageInfo().apply {
++            packageName = old.packageName
++            versionName = "2"
++            longVersionCode = 2
++        })
++        val refresh = InstalledRefresh(context, notifications)
++        refresh.refresh()
++        assertEquals("2", installed.get(old.packageName, null)?.version)
++        val revision = installed.generation()
++        refresh.refresh()
++        assertEquals(revision, installed.generation())
++        coVerify(exactly = 2) { notifications.refresh(false) }
++    }
++
++    @Test
++    fun broadcastDuringScanWinsOverStaleResult() = runBlocking {
++        val token = installed.generation()
++        val replacement = old.copy(version = "2", versionCode = 2)
++        installed.put(replacement)
++        assertFalse(installed.reconcile(token, listOf(old)))
++        assertEquals(replacement, installed.get(old.packageName, null))
++    }
++
++    @Test
++    fun cancelledInstallKeepsVersionAndRealRemovalClearsIt() = runBlocking {
++        val token = installed.generation()
++        assertTrue(installed.reconcile(token, listOf(old)))
++        assertEquals(old, installed.get(old.packageName, null))
++        assertTrue(installed.reconcile(token, listOf(old.copy(packageName = "com.example.other"))))
++        assertNull(installed.get(old.packageName, null))
++    }
++}

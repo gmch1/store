@@ -2,5 +2,6 @@
   "ming-store.patch",
   "update-state.patch",
   "repository-dns.patch",
-  "local-network.patch"
+  "local-network.patch",
+  "installed-refresh.patch"
 ]

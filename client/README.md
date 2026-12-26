@@ -13,6 +13,7 @@
 - `patches/update-state.patch`：更新通知刷新、前台同步和相关回归测试。
 - `patches/repository-dns.patch`：Android 10 及以上在直连仓库域名解析失败时，通过系统解析器显式查询 AAAA，保留原域名和 TLS 校验。
 - `patches/local-network.patch`：Android 17 及以上检测到仓库位于当前 Wi-Fi 直连网段时申请本地网络权限。
+- `patches/installed-refresh.patch`：返回商店时核对系统安装版本，重新计算更新列表和现有通知。
 - `../scripts/client_config.py`：读取并校验配置，区分可嵌入客户端的值和签名文件引用。
 - `../scripts/prepare_client.py`：创建独立上游工作目录、应用补丁、生成连接配置。
 - `../scripts/build_client.py`：统一执行测试、release 构建、签名核对和完整源码归档。
