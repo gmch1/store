@@ -11,6 +11,7 @@
 - `release.json`：我们的公开包名、版本名和 versionCode。
 - `patches/ming-store.patch`：名称、图标、署名、单仓库首次初始化和默认偏好。
 - `patches/update-state.patch`：更新通知刷新、前台同步和相关回归测试。
+- `patches/repository-dns.patch`：Android 10 及以上在直连仓库域名解析失败时，通过系统解析器显式查询 AAAA，保留原域名和 TLS 校验。
 - `../scripts/client_config.py`：读取并校验配置，区分可嵌入客户端的值和签名文件引用。
 - `../scripts/prepare_client.py`：创建独立上游工作目录、应用补丁、生成连接配置。
 - `../scripts/build_client.py`：统一执行测试、release 构建、签名核对和完整源码归档。

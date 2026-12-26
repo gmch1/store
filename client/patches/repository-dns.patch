@@ -1,0 +1,121 @@
+diff --git a/app/src/main/kotlin/com/looker/droidify/di/NetworkModule.kt b/app/src/main/kotlin/com/looker/droidify/di/NetworkModule.kt
+index 063063b..05e1317 100644
+--- a/app/src/main/kotlin/com/looker/droidify/di/NetworkModule.kt
++++ b/app/src/main/kotlin/com/looker/droidify/di/NetworkModule.kt
+@@ -29,6 +29,7 @@ object NetworkModule {
+     fun provideHttpClient(settingsRepository: SettingsRepository): OkHttpClient {
+         val proxyPreference = runBlocking { settingsRepository.getInitial().proxy }
+         return OkHttpClient.Builder()
++            .apply { if (proxyPreference.type == ProxyType.DIRECT) dns(RepositoryDns()) }
+             .proxy(proxyPreference.toProxy())
+             .connectTimeout(30_000L, TimeUnit.MILLISECONDS)
+             .readTimeout(15_000L, TimeUnit.MILLISECONDS)
+diff --git a/app/src/main/kotlin/com/looker/droidify/di/RepositoryDns.kt b/app/src/main/kotlin/com/looker/droidify/di/RepositoryDns.kt
+new file mode 100644
+index 0000000..d2630a4
+--- /dev/null
++++ b/app/src/main/kotlin/com/looker/droidify/di/RepositoryDns.kt
+@@ -0,0 +1,66 @@
++package com.looker.droidify.di
++
++import android.net.DnsResolver
++import android.os.Build
++import android.os.CancellationSignal
++import com.looker.droidify.StoreConfig
++import okhttp3.Dns
++import java.net.Inet6Address
++import java.net.InetAddress
++import java.net.URI
++import java.net.UnknownHostException
++import java.util.concurrent.CountDownLatch
++import java.util.concurrent.Executor
++import java.util.concurrent.TimeUnit
++
++/** Only retry a failed direct lookup of the configured repository.
++ * Keep the original URL, TLS peer name and Android's network selection.
++ */
++internal class RepositoryDns(
++    private val repository: String = URI(StoreConfig.REPO_URL).host,
++    private val primary: Dns = Dns.SYSTEM,
++    private val fallback: (String) -> List<InetAddress> = ::lookupIpv6,
++) : Dns {
++    override fun lookup(hostname: String): List<InetAddress> = try {
++        primary.lookup(hostname)
++    } catch (failure: UnknownHostException) {
++        if (!repository.equals(hostname, ignoreCase = true)) throw failure
++        val result = try {
++            fallback(hostname).filterIsInstance<Inet6Address>()
++        } catch (e: InterruptedException) {
++            Thread.currentThread().interrupt()
++            throw failure
++        } catch (e: Exception) {
++            failure.addSuppressed(e)
++            throw failure
++        }
++        result.ifEmpty { throw failure }
++    }
++}
++
++private fun lookupIpv6(host: String): List<InetAddress> {
++    if (Build.VERSION.SDK_INT < 29) return emptyList()
++    val done = CountDownLatch(1)
++    val cancel = CancellationSignal()
++    var result = emptyList<InetAddress>()
++    try {
++        DnsResolver.getInstance().query(
++            null, host, DnsResolver.TYPE_AAAA,
++            DnsResolver.FLAG_NO_CACHE_LOOKUP or DnsResolver.FLAG_NO_CACHE_STORE,
++            Executor { it.run() }, cancel,
++            object : DnsResolver.Callback<List<InetAddress>> {
++                override fun onAnswer(answer: List<InetAddress>, rcode: Int) {
++                    if (rcode == 0) result = answer
++                    done.countDown()
++                }
++
++                override fun onError(error: DnsResolver.DnsException) {
++                    done.countDown()
++                }
++            },
++        )
++        return if (done.await(4, TimeUnit.SECONDS)) result else emptyList()
++    } finally {
++        cancel.cancel()
++    }
++}
+diff --git a/app/src/test/kotlin/com/looker/droidify/di/RepositoryDnsTest.kt b/app/src/test/kotlin/com/looker/droidify/di/RepositoryDnsTest.kt
+new file mode 100644
+index 0000000..5f49c0f
+--- /dev/null
++++ b/app/src/test/kotlin/com/looker/droidify/di/RepositoryDnsTest.kt
+@@ -0,0 +1,31 @@
++package com.looker.droidify.di
++
++import okhttp3.Dns
++import org.junit.jupiter.api.Test
++import java.net.InetAddress
++import java.net.UnknownHostException
++import kotlin.test.assertEquals
++import kotlin.test.assertFailsWith
++
++class RepositoryDnsTest {
++    private val domain = "store.example.org"
++    private val v6 = InetAddress.getByName("2001:db8::1")
++    private val v4 = InetAddress.getByName("192.0.2.1")
++    private val missing = object : Dns {
++        override fun lookup(hostname: String): List<InetAddress> = throw UnknownHostException(hostname)
++    }
++
++    @Test fun directIpv6OnlyWhenNeeded() {
++        val dns = RepositoryDns(domain, missing) { listOf(v4, v6) }
++        assertEquals(listOf(v6), dns.lookup(domain))
++        assertFailsWith<UnknownHostException> { dns.lookup("other.example.org") }
++        assertFailsWith<UnknownHostException> { RepositoryDns(domain, missing) { emptyList() }.lookup(domain) }
++    }
++
++    @Test fun normalLookupIsUnchanged() {
++        val ok = object : Dns {
++            override fun lookup(hostname: String) = listOf(v4)
++        }
++        assertEquals(listOf(v4), RepositoryDns(domain, ok) { error("unexpected fallback") }.lookup(domain))
++    }
++}
